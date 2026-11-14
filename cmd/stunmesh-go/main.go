@@ -17,7 +17,7 @@ import (
 	"github.com/tjjh89017/stunmesh-go/app"
 	_ "github.com/tjjh89017/stunmesh-go/builtin/opendht"
 
-	_ "github.com/tarasglek/stunmesh-avahi/avahi"
+	_ "github.com/tarasglek/stunmesh-avahi/lan"
 	_ "github.com/tarasglek/stunmesh-avahi/lease"
 )
 

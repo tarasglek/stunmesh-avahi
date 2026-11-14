@@ -97,14 +97,8 @@ set firewall.wgmesh_in.src='wan'
 set firewall.wgmesh_in.proto='udp'
 set firewall.wgmesh_in.dest_port='{port}'
 set firewall.wgmesh_in.target='ACCEPT'
-# mDNS multicast only, so the avahi plugin sees LAN peers on home Wi-Fi.
-set firewall.mdns_in=rule
-set firewall.mdns_in.name='Allow-mDNS'
-set firewall.mdns_in.src='wan'
-set firewall.mdns_in.proto='udp'
-set firewall.mdns_in.dest_ip='224.0.0.251'
-set firewall.mdns_in.dest_port='5353'
-set firewall.mdns_in.target='ACCEPT'
+# Left by bundles that found LAN peers over mDNS.
+delete firewall.mdns_in
 """
 
 
@@ -140,10 +134,11 @@ plugins:
     name: lease
     next: dht
     keepalive: {KEEPALIVE}s
-  # LAN address via mDNS when the peer shares our public IP.
+  # Publishes our LAN address in the record; answers with the peer's when
+  # it shares our public IP.
   mesh:
     type: builtin
-    name: avahi
+    name: lan
     next: leased
 """
 
@@ -157,14 +152,15 @@ def client_json(name, ip, port, peers):
         "interface": {"addresses": [f"{ip}/24"], "listen_port": port, "protocol": "ipv4"},
         "peers": [
             {"name": k, "public_key": p["pubkey"], "allowed_ips": [f"{p['ip']}/32"],
-             "plugin": "leased", "persistent_keepalive": KEEPALIVE}
+             "plugin": "mesh", "persistent_keepalive": KEEPALIVE}
             for k, p in peers.items()
         ],
-        # No avahi: the client has no mDNS. lease as on the other nodes.
+        # The same chain as the other nodes.
         "plugins": [
             {"instance": "dht", "type": "builtin", "name": "opendht", "config": {"endpoints": DHT}},
             {"instance": "leased", "type": "builtin", "name": "lease",
              "config": {"next": "dht", "keepalive": f"{KEEPALIVE}s"}},
+            {"instance": "mesh", "type": "builtin", "name": "lan", "config": {"next": "leased"}},
         ],
         "stun": {"addresses": STUN},
         "refresh_interval_seconds": 60,

@@ -1,4 +1,4 @@
-# Smoke config for make check: avahi wraps lease, which wraps upstream's
+# Smoke config for make check: lan wraps lease, which wraps upstream's
 # opendht, each by instance name. Plugin creation does not dial, and the
 # endpoint is a dead local port in case this ever runs as root.
 refresh_interval: "1m"
@@ -16,5 +16,5 @@ plugins:
     next: dht
   mesh:
     type: builtin
-    name: avahi
+    name: lan
     next: leased

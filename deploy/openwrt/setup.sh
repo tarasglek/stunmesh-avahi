@@ -11,9 +11,9 @@ trap '' HUP PIPE
 	echo "bin/stunmesh-go does not run here; wrong arch bundle?" >&2
 	exit 1
 }
-for cmd in wg avahi-browse; do
+for cmd in wg; do
 	command -v $cmd >/dev/null || {
-		echo "missing $cmd; install wireguard-tools avahi-dbus-daemon avahi-utils (apk or opkg)" >&2
+		echo "missing $cmd; install wireguard-tools (apk or opkg)" >&2
 		exit 1
 	}
 done
@@ -24,6 +24,7 @@ chmod 700 /etc/stunmesh /etc/wireguard
 # which cp would write through; remove it all first. The old daemon's shell
 # plugin calls fail until the restart below.
 rm -f /usr/local/bin/stunmesh-bb /usr/local/bin/stunmesh-avahi /usr/local/bin/stunmesh-opendht-shell /usr/local/bin/stunmesh-go
+rm -f /etc/avahi/services/stunmesh-*.service
 cp "$d/bin/stunmesh-go" /usr/local/bin/stunmesh-go
 chmod 755 /usr/local/bin/stunmesh-go
 cp "$d/node/config.yaml" /etc/stunmesh/config.yaml

@@ -1,5 +1,5 @@
 # Release artifact per arch, stunmesh-bundle-linux-<arch>-<version>.tar.gz:
-#   stunmesh/bin/stunmesh-go   stunmesh-go with opendht, lease and avahi linked in
+#   stunmesh/bin/stunmesh-go   stunmesh-go with opendht, lease and lan linked in
 #   stunmesh/licenses/         stunmesh-go and stunmesh-avahi licenses
 #   stunmesh/*                 deploy/: config generator, installers, units
 # No site config goes in: mesh.yaml and rendered node configs stay with the user.

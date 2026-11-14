@@ -22,9 +22,9 @@ fi
 	echo "bin/stunmesh-go does not run here; wrong arch bundle?" >&2
 	exit 1
 }
-for cmd in wg wg-quick avahi-browse; do
+for cmd in wg wg-quick; do
 	command -v $cmd >/dev/null || {
-		echo "missing $cmd; apt install wireguard-tools avahi-daemon avahi-utils" >&2
+		echo "missing $cmd; apt install wireguard-tools" >&2
 		exit 1
 	}
 done
@@ -40,6 +40,8 @@ install_if_changed() {
 # Bundles up to v0.2 shipped a makebb binary and a shell plugin chain. The old
 # daemon's plugin calls fail until the restart below.
 rm -f /usr/local/bin/stunmesh-bb /usr/local/bin/stunmesh-avahi /usr/local/bin/stunmesh-opendht-shell
+# Left by bundles that found LAN peers over mDNS.
+rm -f /etc/avahi/services/stunmesh-*.service
 [ ! -L /usr/local/bin/stunmesh-go ] || rm /usr/local/bin/stunmesh-go
 bin_changed=$(install_if_changed "$BUNDLE/bin/stunmesh-go" /usr/local/bin/stunmesh-go 0755)
 

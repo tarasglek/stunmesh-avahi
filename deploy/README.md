@@ -3,9 +3,9 @@
 Everything to run a [stunmesh-go](https://github.com/tjjh89017/stunmesh-go)
 WireGuard mesh on systemd and OpenWrt nodes. Nodes find each other's public
 UDP endpoint with STUN and OpenDHT (no account needed); nodes sharing a
-public IP use LAN addresses found over mDNS.
+public IP use the LAN addresses they publish alongside.
 
-- `bin/stunmesh-go`: stunmesh-go with the opendht, lease and avahi plugins
+- `bin/stunmesh-go`: stunmesh-go with the opendht, lease and lan plugins
 - `gen.py`: renders each node's configs from `mesh.yaml` (needs [uv](https://docs.astral.sh/uv/))
 - `install.sh`: installs a systemd node, run on the node
 - `install-openwrt.sh`: installs an OpenWrt node over ssh, run from any host
@@ -36,6 +36,5 @@ attached to its `sm` binary with `sm config attach`. `sm keygen` on the
 device prints the `pubkey` for `mesh.yaml`; then reinstall the other nodes
 as usual.
 
-Node requirements: `wireguard-tools`, `avahi-daemon` (OpenWrt: `avahi-dbus-daemon`)
-and `avahi-utils`. OpenWrt nodes treat the mesh like LAN (firewall zone 0) and
-accept WireGuard and mDNS from `wan`.
+Node requirements: `wireguard-tools`. OpenWrt nodes treat the mesh like LAN
+(firewall zone 0) and accept WireGuard from `wan`.

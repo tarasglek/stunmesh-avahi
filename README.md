@@ -4,11 +4,11 @@ Two [stunmesh-go](https://github.com/tjjh89017/stunmesh-go) plugins, and a
 stunmesh-go binary with them compiled in, for a WireGuard mesh that costs
 next to nothing on metered links and works between peers on the same LAN.
 
-- **avahi**: stunmesh only publishes each node's public ip:port, so two
+- **lan**: stunmesh only publishes each node's public ip:port, so two
   nodes behind the same router try to reach each other through its public
-  IP, which fails unless the router hairpins UDP. avahi advertises the
-  WireGuard device over mDNS and, when a peer shares our public IP and is
-  visible on the LAN, answers with its LAN ip:port instead.
+  IP, which fails unless the router hairpins UDP. lan adds our LAN ip:port
+  to the sealed record as `"lan"` and, when a peer shares our public IP,
+  answers with its LAN ip:port instead. Peers without it ignore the field.
 - **lease**: publishes our record only when it changes or before the DHT
   expires it, skips lookups of peers with a fresh WireGuard handshake, and
   quiets peers that are away: their lookups back off to every 4 minutes
@@ -43,15 +43,16 @@ plugins:
     keepalive: 25s   # the WireGuard config's persistent keepalive; omit to leave keepalives alone
   mesh:
     type: builtin
-    name: avahi
+    name: lan
     next: leased
 ```
 
 lease republishes every 7m30s, so keep stunmesh's `refresh_interval` at 2
 minutes or less against OpenDHT's 10 minute expiry.
 
-avahi writes `/etc/avahi/services/stunmesh-<device>.service`, only when the
-port or key changes.
+lan opens and reseals records with the device's private key, since the core
+hands plugins sealed values only
+([#343](https://github.com/tjjh89017/stunmesh-go/issues/343)).
 
 ## Measured
 
@@ -86,8 +87,12 @@ Release: tag, push the tag, `make release`.
 ## Limits
 
 - IPv4 only: live and LAN answers are IPv4 records.
-- No multicast (guest Wi-Fi, client isolation): avahi falls back to the
-  store's record.
+- The same public IP is not always the same LAN (carrier-grade NAT, guest
+  Wi-Fi, client isolation): when a LAN answer brings no handshake, lan
+  answers with the public record for 10 minutes before trying LAN again.
+  This needs persistent keepalive, which `gen.py` sets, so a LAN answer
+  brings a handshake by the next lookup.
+- LAN peers are found through the store, so not without internet.
 - A waking peer: 2m20s to 7m23s to reconnect without the watch, measured
   after one laptop wake; with it, put-to-push took under 3 seconds.
 

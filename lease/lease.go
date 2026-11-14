@@ -34,7 +34,7 @@
 // keepalive set to the configured interval, which should match the
 // WireGuard config. Unset, lease leaves keepalives alone. During backoff Get
 // answers with the endpoint WireGuard has; a peer that never had one gets an
-// error instead, which avahi above treats as no record and browses mDNS for.
+// error instead.
 //
 // With keepalive set, lease also watches each away peer's key on Jami's
 // OpenDHT proxies (GET /key/<k>/listen) and treats a fresh record there as
@@ -260,7 +260,7 @@ func (s *Store) Get(ctx context.Context, req pluginapi.PluginRequest) (string, e
 	// No wait left, or more than the cap (a clock stepped back): look now.
 	if wait := a.next.Sub(s.now()); isAway && wait > 0 && wait <= maxBackoff {
 		// Answering with the endpoint WireGuard already has changes nothing
-		// in the core, and spares a warning and an avahi browse per tick.
+		// in the core, and spares a warning per tick.
 		if sealed, ok := answer(d, peer); ok {
 			return sealed, nil
 		}
