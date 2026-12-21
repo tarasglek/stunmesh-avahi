@@ -35,15 +35,17 @@ nodes = yaml.safe_load(MESH.read_text())["nodes"]
 
 ports = [n["port"] for n in nodes.values() if "port" in n]
 for name, n in nodes.items():
+    if n.get("client") and n.get("openwrt"):
+        sys.exit(f"{name}: client and openwrt are exclusive")
+    if n.get("client"):
+        continue  # a client binds a random port per session; "port" is unused
     if "port" not in n:
         # count down from the top, so new nodes never reuse a port
         sys.exit(f"{name}: no port; add \"port: {min(ports, default=PORT_MAX + 1) - 1}\"")
     if not PORT_MIN <= n["port"] <= PORT_MAX:
         sys.exit(f"{name}: port {n['port']} outside {PORT_MIN}-{PORT_MAX}")
-    if n.get("client") and n.get("openwrt"):
-        sys.exit(f"{name}: client and openwrt are exclusive")
 for key in ("port", "ip"):
-    seen = [n[key] for n in nodes.values()]
+    seen = [n[key] for n in nodes.values() if key in n and not (key == "port" and n.get("client"))]
     dup = {v for v in seen if seen.count(v) > 1}
     if dup:
         sys.exit(f"duplicate {key}: {', '.join(map(str, dup))}")
@@ -143,13 +145,15 @@ plugins:
 """
 
 
-def client_json(name, ip, port, peers):
+def client_json(name, ip, peers):
     """stunmesh-cli's node config: stunmesh-go's mobile tunnel JSON without
     the private key, which stays on the device, plus the static hosts table
-    the client resolves names from. All of it is public."""
+    the client resolves names from. All of it is public. No listen_port: a
+    client binds a random port per session, so a NAT entry stuck on one
+    port pairing is never reused (README, stuck port pairings)."""
     return json.dumps({
         "name": name,
-        "interface": {"addresses": [f"{ip}/24"], "listen_port": port, "protocol": "ipv4"},
+        "interface": {"addresses": [f"{ip}/24"], "protocol": "ipv4"},
         "peers": [
             {"name": k, "public_key": p["pubkey"], "allowed_ips": [f"{p['ip']}/32"],
              "plugin": "mesh", "persistent_keepalive": KEEPALIVE}
@@ -175,7 +179,7 @@ for name, n in nodes.items():
     d.mkdir(exist_ok=True)
     if n.get("client"):
         # A userspace client: one file, compiled into stunmesh-cli.
-        (d / "node.json").write_text(client_json(name, n["ip"], n["port"], peers))
+        (d / "node.json").write_text(client_json(name, n["ip"], peers))
         continue
     if n.get("openwrt"):
         (d / "wgmesh.uci").write_text(wg_uci(n["ip"], n["port"], peers))

@@ -13,6 +13,9 @@ public IP use the LAN addresses they publish alongside.
 
 Every node listens on its own UDP port from `mesh.yaml` (unique ports let
 plain NAT keep each one, so no router rules are needed) and gets `<node>.mesh.internal` in `/etc/hosts`.
+A `client: true` node is the exception: it binds a random port per
+session, so its `port` is optional and unused (see the main README's
+stuck port pairings).
 
 ## Use
 
