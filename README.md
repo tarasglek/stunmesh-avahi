@@ -14,9 +14,12 @@ next to nothing on metered links and works between peers on the same LAN.
   quiets peers that are away: their lookups back off to every 4 minutes
   and, with `keepalive` set, their WireGuard keepalive is off until they
   return, unless they carried traffic in the hour before, then it stays
-  on for up to a day. With `keepalive` set it also watches away peers on the OpenDHT
-  proxies and restores keepalive as soon as one republishes, so a waking
-  peer is not shut out by our NAT until our next lookup.
+  on for up to a day. With `keepalive` set it also watches every peer on
+  the OpenDHT proxies. When an away peer republishes, lease restores its
+  keepalive at once, so our NAT doesn't shut it out until our next lookup.
+  When a peer publishes a new endpoint, lease points WireGuard at it and
+  sends first, so a peer that came up on a new port gets in within seconds
+  (see [Stuck port pairings](#stuck-port-pairings)).
 
 Both wrap another plugin instance through stunmesh-go's public plugin API
 ([#320](https://github.com/tjjh89017/stunmesh-go/issues/320)), so they work
@@ -53,6 +56,39 @@ minutes or less against OpenDHT's 10 minute expiry.
 lan opens and reseals records with the device's private key, since the core
 hands plugins sealed values only
 ([#343](https://github.com/tjjh89017/stunmesh-go/issues/343)).
+
+## Stuck port pairings
+
+A NAT can keep a stale entry for one port pairing, for example a phone's
+`:32759` and our `:32767`, and drop everything on that pairing. Both ends'
+retries refresh the entry, so it never expires while either side keeps
+trying.
+
+We hit this with a phone (stunmesh-cli `sm`) on an Orange Livebox:
+
+- b550 answered every handshake from the phone's `:32759`; the replies
+  left our router and never reached the phone's `wlan0`.
+- At the same moment, the phone's `:32759` worked to another peer, and
+  a fresh phone port worked to b550's `:32767` both ways.
+
+Only that one pairing was dead. Phones hit this more than other nodes:
+they switch networks and sleep, and a fixed port keeps reusing the same
+pairing through whatever NAT they are on.
+
+The fix is a new port, and two pieces make that work:
+
+- **The moving side starts on a new port.** sm binds port 0 on every
+  start. Daemons keep a static port, because one port serves all their
+  peers.
+- **The other side sends first.** When lease sees a record with a new
+  endpoint, it calls `wgdev.Kick`: keepalive off, endpoint, keepalive
+  on. WireGuard sends only on the keepalive's off-to-on edge, so this
+  makes it send to the new endpoint at once. Without that send, our NAT
+  (no port forward) drops the peer's handshakes to the new port until
+  our next lookup.
+
+Only a record newer than the newest one seen moves a peer, so an old value
+that a reopened stream replays cannot move it back.
 
 ## Measured
 

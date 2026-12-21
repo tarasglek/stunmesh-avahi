@@ -135,7 +135,12 @@ func (n *wnode) keepalive() time.Duration {
 
 // value is a listen line holding a record b published for a, ts old.
 func (n *wnode) value(t *testing.T, age time.Duration) string {
-	rec := seal(t, `{"ipv4":"198.51.100.9:51821"}`, n.aPub, n.bPriv)
+	return n.record(t, `{"ipv4":"198.51.100.9:51821"}`, age)
+}
+
+// record is a listen line holding plaintext sealed by b for a, ts old.
+func (n *wnode) record(t *testing.T, plaintext string, age time.Duration) string {
+	rec := seal(t, plaintext, n.aPub, n.bPriv)
 	env, _ := json.Marshal(map[string]any{"magic": "stunmesh-v1", "ts": n.now.Add(-age).Unix(), "data": rec})
 	line, _ := json.Marshal(map[string]any{"data": base64.StdEncoding.EncodeToString(env), "id": "1", "type": 0})
 	return string(line)
@@ -178,10 +183,12 @@ func TestWatchPushBringsPeerBack(t *testing.T) {
 	if n.keepalive() != 25*time.Second {
 		t.Errorf("keepalive = %v, want restored by the push", n.keepalive())
 	}
-	eventually(t, "listen ended", n.logged(`"reason":"present"`))
 	n.store.Close() // waits for the watch goroutine
+	if !strings.Contains(n.log.String(), `"reason":"close"`) {
+		t.Errorf("stream ended before Close; it must stay open while present:\n%s", n.log.String())
+	}
 	if c := p.conns.Load(); c != 1 {
-		t.Errorf("%d listen connections, want 1: no reopen once present", c)
+		t.Errorf("%d listen connections, want 1: the stream is kept, not reopened", c)
 	}
 }
 
@@ -230,11 +237,10 @@ func TestWatchReopensAfterEOFAndPollStillRuns(t *testing.T) {
 			t.Errorf("log lacks %s:\n%s", w, out)
 		}
 	}
+	// The watch outlives the peer's return: it is what sees the peer's
+	// next move.
 	c := p.conns.Load()
-	n.store.Close() // waits for the watch goroutine
-	if p.conns.Load() > c+1 {
-		t.Errorf("stream reopened after the peer came back")
-	}
+	eventually(t, "a reopen after the peer came back", func() bool { return p.conns.Load() > c })
 }
 
 func TestWatchBacksOffWhenProxyFails(t *testing.T) {
@@ -303,6 +309,76 @@ func TestNewWatchesByDefaultWithKeepalive(t *testing.T) {
 		if got := len(st.(*Store).listen); got != c.want {
 			t.Errorf("%v: %d proxies, want %d", c.cfg, got, c.want)
 		}
+	}
+}
+
+// kicks records wgdev.Kick calls as "endpoint interval".
+func (n *wnode) kicks() *[]string {
+	var k []string
+	n.store.kick = func(_ string, _ [32]byte, ep string, d time.Duration) error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		k = append(k, ep+" "+d.String())
+		n.peer.Endpoint = ep
+		return nil
+	}
+	return &k
+}
+
+func (n *wnode) kicked(k *[]string) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), *k...)
+}
+
+// A present peer that publishes a new endpoint, as a phone does when it
+// comes up on a new port, is followed at once and sent to first: its NAT
+// pairing with our old port may be stuck, and our NAT only lets it in on
+// the new one after we sent there. An older record replayed after it, as a
+// reopened stream does, must not move the peer back, and a record with the
+// endpoint WireGuard already has sends nothing.
+func TestWatchPushMovesPresentPeer(t *testing.T) {
+	p := newProxy(t, false)
+	n := newWatchNode(t, p.URL)
+	k := n.kicks()
+	n.mu.Lock()
+	n.peer.Endpoint, n.peer.LastHandshake = "203.0.113.9:32759", n.now // present, warm
+	n.mu.Unlock()
+	n.get()
+	eventually(t, "listen opened", n.logged(`"listen opened"`))
+	p.lines <- n.record(t, `{"ipv4":"203.0.113.9:40001"}`, 5*time.Second)
+	eventually(t, "peer moved", n.logged(`"peer moved"`))
+	p.lines <- n.record(t, `{"ipv4":"203.0.113.9:32759"}`, time.Minute) // older
+	p.lines <- n.record(t, `{"ipv4":"203.0.113.9:40001"}`, 0)           // newer, same endpoint
+	p.lines <- "end"                                                     // lines are handled in order
+	eventually(t, "all values handled", n.logged(`"why":"unparsable"`))
+	n.store.Close()
+	if !n.logged(`"why":"not newer"`)() {
+		t.Errorf("older record not refused:\n%s", n.log.String())
+	}
+	if got := n.kicked(k); len(got) != 1 || got[0] != "203.0.113.9:40001 25s" {
+		t.Errorf("kicks = %q, want one to the new port with the configured keepalive", got)
+	}
+	if !n.logged(`"from":"203.0.113.9:32759","to":"203.0.113.9:40001"`)() {
+		t.Errorf("log lacks the move:\n%s", n.log.String())
+	}
+}
+
+// A peer WireGuard reaches on our LAN that changes port is kicked to its
+// new LAN address, not to its public one, which our NAT may not hairpin.
+func TestWatchPushKeepsLANPeerOnLAN(t *testing.T) {
+	p := newProxy(t, false)
+	n := newWatchNode(t, p.URL)
+	k := n.kicks()
+	n.mu.Lock()
+	n.peer.Endpoint = "192.168.1.19:32759"
+	n.mu.Unlock()
+	n.get()
+	eventually(t, "listen opened", n.logged(`"listen opened"`))
+	p.lines <- n.record(t, `{"ipv4":"203.0.113.9:40001","lan":"192.168.1.19:40001"}`, 0)
+	eventually(t, "peer moved", n.logged(`"peer moved"`))
+	if got := n.kicked(k); len(got) != 1 || got[0] != "192.168.1.19:40001 25s" {
+		t.Errorf("kicks = %q, want the LAN address", got)
 	}
 }
 

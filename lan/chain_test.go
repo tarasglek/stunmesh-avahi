@@ -19,6 +19,7 @@ type backend struct{ dev *wgdev.Device }
 
 func (b backend) Read() (wgdev.Device, error)                { return *b.dev, nil }
 func (b backend) SetKeepalive([32]byte, time.Duration) error { return nil }
+func (b backend) SetEndpoint([32]byte, string) error         { return nil }
 
 type stores struct{ s pluginapi.Store }
 

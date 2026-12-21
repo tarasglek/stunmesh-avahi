@@ -36,15 +36,27 @@
 // answers with the endpoint WireGuard has; a peer that never had one gets an
 // error instead.
 //
-// With keepalive set, lease also watches each away peer's key on Jami's
-// OpenDHT proxies (GET /key/<k>/listen) and treats a fresh record there as
-// the peer being back: keepalive is restored at once, and the kernel sends
-// one packet on 0 -> non-zero, which reopens our NAT's filter for the peer
-// so its handshakes get in. Without it a waking peer is only let in after
-// our next backoff lookup. The backoff lookups continue unchanged, so the
-// log shows whether the push or the poll saw the peer first. The proxies
-// are interchangeable: each stream uses the next one, so one that is down
-// is skipped. A stream that ends is reopened while the peer is still away.
+// With keepalive set, lease also watches each peer's key on Jami's OpenDHT
+// proxies (GET /key/<k>/listen), from the first Get until Close, and acts
+// on every fresh record there:
+//
+//   - An away peer is back: keepalive is restored at once, and the kernel
+//     sends one packet on 0 -> non-zero, which reopens our NAT's filter for
+//     the peer so its handshakes get in. Without it a waking peer is only
+//     let in after our next backoff lookup.
+//   - A record with an endpoint other than the one WireGuard has is a peer
+//     that came up on a new port or network: lease points WireGuard at it
+//     and sends first (wgdev.Kick), so our NAT lets the peer in. This is
+//     what lets a peer leave a stuck port pairing: a NAT entry that drops
+//     one pairing's packets is kept alive by both ends retrying, so the
+//     fix is a new port, and a new port is only reachable once we sent
+//     to it. Only records newer than the newest seen count, so an old
+//     value a reopened stream replays cannot move the peer back.
+//
+// The backoff lookups continue unchanged, so the log shows whether the
+// push or the poll saw the peer first. The proxies are interchangeable:
+// each stream uses the next one, so one that is down is skipped. A stream
+// that ends is reopened.
 //
 // Config:
 //
@@ -108,6 +120,7 @@ func New(ctx context.Context, raw pluginapi.PluginConfig, stores pluginapi.Plugi
 		return nil, err
 	}
 	s := newStore(inner, cfg.Keepalive, wgdev.Read, wgdev.SetKeepalive, wallClock)
+	s.kick = wgdev.Kick
 	if cfg.Keepalive != 0 {
 		// Turning keepalive off for away peers is what makes our NAT drop
 		// them when they wake, so the watch comes with it.
@@ -177,19 +190,21 @@ type Store struct {
 	keepalive    time.Duration // 0: leave WireGuard keepalives alone
 	device       func(name string) (wgdev.Device, error)
 	setKeepalive func(device string, peer [32]byte, interval time.Duration) error
+	kick         func(device string, peer [32]byte, endpoint string, interval time.Duration) error // nil: never move a peer's endpoint
 	now          func() time.Time
-	listen       []string      // OpenDHT proxy URLs to watch away peers on; nil off
+	listen       []string      // OpenDHT proxy URLs to watch peers on; nil off
 	retry        time.Duration // wait before reopening an ended stream
 	mu           sync.Mutex
 	last         map[string]published
 	away         map[string]away
 	traffic      map[string]traffic
 	watches      map[string]*watch
+	newest       map[string]int64 // ts of the newest pushed record per key
 	wg           sync.WaitGroup
 }
 
 func newStore(inner pluginapi.Store, keepalive time.Duration, device func(string) (wgdev.Device, error), setKeepalive func(string, [32]byte, time.Duration) error, now func() time.Time) *Store {
-	return &Store{inner: inner, keepalive: keepalive, device: device, setKeepalive: setKeepalive, now: now, retry: 30 * time.Second, last: map[string]published{}, away: map[string]away{}, traffic: map[string]traffic{}, watches: map[string]*watch{}}
+	return &Store{inner: inner, keepalive: keepalive, device: device, setKeepalive: setKeepalive, now: now, retry: 30 * time.Second, last: map[string]published{}, away: map[string]away{}, traffic: map[string]traffic{}, watches: map[string]*watch{}, newest: map[string]int64{}}
 }
 
 // Set is not reentrant per key: the core publishes sequentially
@@ -245,6 +260,9 @@ func (s *Store) Get(ctx context.Context, req pluginapi.PluginRequest) (string, e
 		t.active = s.now()
 	}
 	s.traffic[key] = traffic{peer.Bytes, t.active}
+	if len(s.listen) > 0 && s.watches[key] == nil {
+		s.startWatch(ctx, req)
+	}
 	s.mu.Unlock()
 	if s.handshakeFresh(peer) {
 		// The tunnel is up, so the peer is present whatever the backend says.
@@ -289,9 +307,6 @@ func (s *Store) gone(ctx context.Context, req pluginapi.PluginRequest, peer wgde
 	s.mu.Lock()
 	active := s.traffic[req.Key].active
 	s.away[req.Key] = a
-	if len(s.listen) > 0 && s.watches[req.Key] == nil {
-		s.startWatch(ctx, req)
-	}
 	s.mu.Unlock()
 	warm := !active.IsZero() && a.since.Sub(active) < keepWarm && s.now().Sub(a.since) < keepWarmMax
 	if a.fails == 1 {
@@ -305,15 +320,13 @@ func (s *Store) gone(ctx context.Context, req pluginapi.PluginRequest, peer wgde
 	s.setPeerKeepalive(ctx, req.Device, peer, 0)
 }
 
-// present clears a peer's away state, stops its watch and restores its
-// keepalive. source says what showed the peer is back: a fresh "handshake",
+// present clears a peer's away state and restores its keepalive. source says what showed the peer is back: a fresh "handshake",
 // a "poll" that found its record, or a "push" from the watch.
 func (s *Store) present(ctx context.Context, req pluginapi.PluginRequest, peer wgdev.Peer, source string) {
 	s.mu.Lock()
 	a, wasAway := s.away[req.Key]
 	delete(s.away, req.Key)
 	w := s.watches[req.Key]
-	delete(s.watches, req.Key)
 	s.mu.Unlock()
 	if wasAway {
 		ev := zerolog.Ctx(ctx).Info().Str("plugin", "lease").Str("peer", pluginapi.Key(peer.PublicKey).String()[:8]).
@@ -329,10 +342,41 @@ func (s *Store) present(ctx context.Context, req pluginapi.PluginRequest, peer w
 		}
 		ev.Msg("peer back")
 	}
-	if w != nil {
-		w.cancel(errPresent)
-	}
 	s.setPeerKeepalive(ctx, req.Device, peer, s.keepalive)
+}
+
+// follow points WireGuard at the endpoint in a peer's pushed record, msg,
+// when it is not the one WireGuard has, and sends to it first. The record's
+// "lan" is taken when WireGuard already reaches the peer on that LAN host,
+// so a peer on our LAN that changed port stays on the LAN; otherwise its
+// "ipv4", and the core's next tick picks "lan" if the lan plugin prefers it.
+func (s *Store) follow(ctx context.Context, req pluginapi.PluginRequest, peer wgdev.Peer, msg []byte) {
+	if s.kick == nil || s.keepalive == 0 {
+		return
+	}
+	var rec struct {
+		IPv4 string `json:"ipv4"`
+		LAN  string `json:"lan"`
+	}
+	if json.Unmarshal(msg, &rec) != nil {
+		return
+	}
+	target := rec.IPv4
+	if lan, err := netip.ParseAddrPort(rec.LAN); err == nil {
+		if cur, err := netip.ParseAddrPort(peer.Endpoint); err == nil && cur.Addr() == lan.Addr() {
+			target = rec.LAN
+		}
+	}
+	ap, err := netip.ParseAddrPort(target)
+	if err != nil || !ap.Addr().Is4() || target == peer.Endpoint {
+		return
+	}
+	log := zerolog.Ctx(ctx).With().Str("plugin", "lease").Str("peer", pluginapi.Key(peer.PublicKey).String()[:8]).Logger()
+	if err := s.kick(req.Device, peer.PublicKey, target, s.keepalive); err != nil {
+		log.Warn().Err(err).Msg("kick")
+		return
+	}
+	log.Info().Str("from", peer.Endpoint).Str("to", target).Msg("peer moved")
 }
 
 // setPeerKeepalive writes to WireGuard only when the interval differs.
@@ -363,20 +407,18 @@ func answer(d wgdev.Device, p wgdev.Peer) (string, bool) {
 }
 
 // pushMaxAge is how old a record from a listen stream may be and still count
-// as the peer being back. OpenDHT expires values after 10 minutes, so an
+// as the peer's current record. OpenDHT expires values after 10 minutes, so an
 // older one is a copy the proxy failed to drop; the minute between allows
 // for clock skew. The ts is the publisher's and not sealed, so a replayed
-// record with a fresh ts passes: that costs a restored keepalive until the
-// next lookup marks the peer away again.
+// record with a fresh ts passes: that costs a restored keepalive and an
+// endpoint pointing at the replayed address until the next lookup or the
+// peer's next authenticated packet, which WireGuard roams to.
 const pushMaxAge = 9 * time.Minute
 
 // Why a watch was stopped, as context causes.
-var (
-	errPresent = errors.New("present")
-	errClose   = errors.New("close")
-)
+var errClose = errors.New("close")
 
-// watch is an away peer's listen stream.
+// watch is a peer's listen stream.
 type watch struct {
 	started time.Time
 	cancel  context.CancelCauseFunc
@@ -391,7 +433,7 @@ var listenClient = &http.Client{Transport: &http.Transport{
 	ResponseHeaderTimeout: 15 * time.Second,
 }}
 
-// startWatch runs req's peer's watch until present or Close stops it. Call
+// startWatch runs req's peer's watch until Close stops it. Call
 // with mu held. A stream that ends sooner than retry after it started, such
 // as a refused connection or an error status, doubles the wait before the
 // next one, up to maxBackoff, so a proxy that is down costs no more than
@@ -421,8 +463,8 @@ func (s *Store) startWatch(ctx context.Context, req pluginapi.PluginRequest) {
 	}()
 }
 
-// stream reads one listen stream until it ends, and calls present on the
-// first fresh record of req's peer. log carries the plugin and peer fields;
+// stream reads one listen stream until it ends, handing each line to
+// pushed. log carries the plugin and peer fields;
 // base, given to present, does not.
 func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req pluginapi.PluginRequest, proxy string) {
 	opened, values := s.now(), 0
@@ -455,9 +497,7 @@ func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req plugi
 		values++
 		if why := s.pushed(base.WithContext(ctx), req, sc.Bytes()); why != "" {
 			log.Debug().Str("why", why).Msg("value ignored")
-			continue
 		}
-		return
 	}
 	if sc.Err() != nil {
 		reason = "error: " + sc.Err().Error()
@@ -465,7 +505,8 @@ func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req plugi
 }
 
 // pushed handles one line of a listen stream: a fresh record that opens
-// with our key marks the peer present, logging to ctx's logger. It returns
+// with our key, newer than any taken before, marks the peer present and
+// moves WireGuard to its endpoint, logging to ctx's logger. It returns
 // why a line was ignored, or "" when it was taken.
 func (s *Store) pushed(ctx context.Context, req pluginapi.PluginRequest, line []byte) string {
 	var v struct {
@@ -492,10 +533,21 @@ func (s *Store) pushed(ctx context.Context, req pluginapi.PluginRequest, line []
 	if !ok {
 		return "unknown peer"
 	}
-	if _, err := endpoint.Open(env.Data, req.PeerPublicKey, d.PrivateKey); err != nil {
+	msg, err := endpoint.Open(env.Data, req.PeerPublicKey, d.PrivateKey)
+	if err != nil {
 		return "unopenable"
 	}
+	s.mu.Lock()
+	newest := s.newest[req.Key]
+	if env.Ts > newest {
+		s.newest[req.Key] = env.Ts
+	}
+	s.mu.Unlock()
+	if env.Ts <= newest {
+		return "not newer"
+	}
 	s.present(ctx, req, peer, "push")
+	s.follow(ctx, req, peer, msg)
 	return ""
 }
 

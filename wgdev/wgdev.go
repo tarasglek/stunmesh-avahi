@@ -11,6 +11,7 @@ package wgdev
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type Device struct {
 type Backend interface {
 	Read() (Device, error)
 	SetKeepalive(peer [32]byte, interval time.Duration) error
+	SetEndpoint(peer [32]byte, endpoint string) error
 }
 
 var (
@@ -115,6 +117,44 @@ func Lookup(read func(string) (Device, error), req pluginapi.PluginRequest) (Dev
 		}
 	}
 	return Device{}, Peer{}, false
+}
+
+// Kick points one peer at endpoint ("ip:port") and makes WireGuard send
+// to it now. Setting an endpoint alone sends nothing; WireGuard sends a
+// keepalive, or a handshake initiation without a session, only when the
+// keepalive goes from off to on (kernel netlink.c, wireguard-go uapi.go).
+// So: keepalive off, then endpoint, then keepalive on. A peer behind a NAT
+// with no port forward can only reach us on a new port once we have sent
+// to it from ours.
+func Kick(name string, peer [32]byte, endpoint string, interval time.Duration) error {
+	if b := backend(name); b != nil {
+		if err := b.SetKeepalive(peer, 0); err != nil {
+			return err
+		}
+		if err := b.SetEndpoint(peer, endpoint); err != nil {
+			return err
+		}
+		return b.SetKeepalive(peer, interval)
+	}
+	ep, err := net.ResolveUDPAddr("udp", endpoint)
+	if err != nil {
+		return err
+	}
+	c, err := wgctrl.New()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	off := time.Duration(0)
+	if err := c.ConfigureDevice(name, wgtypes.Config{Peers: []wgtypes.PeerConfig{{
+		PublicKey: peer, UpdateOnly: true, PersistentKeepaliveInterval: &off,
+	}}}); err != nil {
+		return err
+	}
+	// One message: the kernel applies the endpoint before the keepalive.
+	return c.ConfigureDevice(name, wgtypes.Config{Peers: []wgtypes.PeerConfig{{
+		PublicKey: peer, UpdateOnly: true, Endpoint: ep, PersistentKeepaliveInterval: &interval,
+	}}})
 }
 
 // SetKeepalive sets one peer's persistent keepalive interval, 0 to turn it
