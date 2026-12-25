@@ -19,7 +19,9 @@ next to nothing on metered links and works between peers on the same LAN.
   keepalive at once, so our NAT doesn't shut it out until our next lookup.
   When a peer publishes a new endpoint, lease points WireGuard at it and
   sends first, so a peer that came up on a new port gets in within seconds
-  (see [Stuck port pairings](#stuck-port-pairings)).
+  (see [Stuck port pairings](#stuck-port-pairings)). If the stream of a
+  peer that is up goes silent for 12 minutes, as after a router reboot,
+  lease reopens them all.
 
 Both wrap another plugin instance through stunmesh-go's public plugin API
 ([#320](https://github.com/tjjh89017/stunmesh-go/issues/320)), so they work

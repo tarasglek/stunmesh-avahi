@@ -265,6 +265,7 @@ func (s *Store) Get(ctx context.Context, req pluginapi.PluginRequest) (string, e
 	}
 	s.mu.Unlock()
 	if s.handshakeFresh(peer) {
+		s.checkWatch(ctx, key)
 		// The tunnel is up, so the peer is present whatever the backend says.
 		s.present(ctx, req, peer, "handshake")
 		if sealed, ok := answer(d, peer); ok {
@@ -415,17 +416,51 @@ func answer(d wgdev.Device, p wgdev.Peer) (string, bool) {
 // peer's next authenticated packet, which WireGuard roams to.
 const pushMaxAge = 9 * time.Minute
 
-// Why a watch was stopped, as context causes.
-var errClose = errors.New("close")
+// silent is how long a stream may go without a line from a peer whose tunnel
+// is up. The peer republishes at the first 1 minute tick past republish, so
+// this allows for that and slow delivery.
+const silent = 12 * time.Minute
 
-// watch is a peer's listen stream.
+// Why a watch or its stream was stopped, as context causes.
+var (
+	errClose  = errors.New("close")
+	errSilent = errors.New("silent")
+)
+
+// watch is a peer's listen stream. mu guards fed and reopen.
 type watch struct {
 	started time.Time
 	cancel  context.CancelCauseFunc
+	fed     time.Time               // when the current stream last had a line; zero: never
+	reopen  context.CancelCauseFunc // ends the current stream only
+}
+
+// checkWatch reopens every stream when key's, whose peer is up and so
+// republishing, has gone silent. A router that reboots forgets idle streams
+// without either end hearing of it, and pushes would stay lost until a
+// restart. The streams share that router, so one dead stream condemns those
+// of away peers too, whose silence says nothing. TCP keepalive would cost
+// data and, behind a user-mode NAT such as QEMU's, probe only the NAT.
+func (s *Store) checkWatch(ctx context.Context, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := s.watches[key]
+	// A stream that never had a line belongs to a peer that does not
+	// publish; reopening for it would never end.
+	if w == nil || w.fed.IsZero() || s.now().Sub(w.fed) < silent {
+		return
+	}
+	zerolog.Ctx(ctx).Info().Str("plugin", "lease").Str("silent", s.now().Sub(w.fed).Round(time.Second).String()).Msg("listen streams dead, reopening")
+	for _, w := range s.watches {
+		w.fed = time.Time{}
+		if w.reopen != nil {
+			w.reopen(errSilent)
+		}
+	}
 }
 
 // listenClient leaves TCP keepalive off: an idle stream then costs nothing,
-// and the backoff lookups notice a peer that a dead stream missed. It dials
+// and checkWatch notices a dead one. It dials
 // directly, not through pluginapi/dialer, so it does not escape a tunnel
 // that routes the proxy's address.
 var listenClient = &http.Client{Transport: &http.Transport{
@@ -440,7 +475,8 @@ var listenClient = &http.Client{Transport: &http.Transport{
 // the lookups.
 func (s *Store) startWatch(ctx context.Context, req pluginapi.PluginRequest) {
 	wctx, cancel := context.WithCancelCause(context.Background())
-	s.watches[req.Key] = &watch{started: s.now(), cancel: cancel}
+	w := &watch{started: s.now(), cancel: cancel}
+	s.watches[req.Key] = w
 	base := zerolog.Ctx(ctx) // present adds plugin and peer itself
 	log := base.With().Str("plugin", "lease").Str("peer", pluginapi.Key(req.PeerPublicKey).String()[:8]).Logger()
 	s.wg.Add(1)
@@ -449,7 +485,12 @@ func (s *Store) startWatch(ctx context.Context, req pluginapi.PluginRequest) {
 		wait := s.retry
 		for i := 0; ; i++ {
 			start := time.Now()
-			s.stream(wctx, base, &log, req, s.listen[i%len(s.listen)])
+			sctx, reopen := context.WithCancelCause(wctx)
+			s.mu.Lock()
+			w.fed, w.reopen = time.Time{}, reopen
+			s.mu.Unlock()
+			s.stream(sctx, base, &log, req, s.listen[i%len(s.listen)], w)
+			reopen(nil)
 			if time.Since(start) >= s.retry {
 				wait = s.retry
 			}
@@ -466,7 +507,7 @@ func (s *Store) startWatch(ctx context.Context, req pluginapi.PluginRequest) {
 // stream reads one listen stream until it ends, handing each line to
 // pushed. log carries the plugin and peer fields;
 // base, given to present, does not.
-func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req pluginapi.PluginRequest, proxy string) {
+func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req pluginapi.PluginRequest, proxy string, w *watch) {
 	opened, values := s.now(), 0
 	reason := "eof"
 	defer func() {
@@ -495,6 +536,9 @@ func (s *Store) stream(ctx context.Context, base, log *zerolog.Logger, req plugi
 	sc := bufio.NewScanner(resp.Body)
 	for sc.Scan() {
 		values++
+		s.mu.Lock()
+		w.fed = s.now()
+		s.mu.Unlock()
 		if why := s.pushed(base.WithContext(ctx), req, sc.Bytes()); why != "" {
 			log.Debug().Str("why", why).Msg("value ignored")
 		}

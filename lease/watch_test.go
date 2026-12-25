@@ -385,3 +385,74 @@ func TestWatchPushKeepsLANPeerOnLAN(t *testing.T) {
 type fakeStores map[string]pluginapi.Store
 
 func (f fakeStores) Lookup(name string) (pluginapi.Store, error) { return f[name], nil }
+
+// up gives the peer a fresh handshake, as a live tunnel has.
+func (n *wnode) up() {
+	n.mu.Lock()
+	n.peer.Endpoint, n.peer.LastHandshake = "203.0.113.9:51821", n.now
+	n.mu.Unlock()
+}
+
+// A stream that fed us and then went silent while its peer is up is dead,
+// though TCP never says so. The others share its path: reopen them all.
+func TestWatchReopensAllWhenOneGoesSilent(t *testing.T) {
+	p := newProxy(t, false)
+	n := newWatchNode(t, p.URL)
+	n.get()
+	// A second watch, of an away peer.
+	n.store.mu.Lock()
+	n.store.startWatch(context.Background(), pluginapi.PluginRequest{Device: "wgmesh", Key: "away"})
+	n.store.mu.Unlock()
+	eventually(t, "both streams", func() bool { return p.conns.Load() == 2 })
+	key := endpoint.Key(n.bPub, n.aPub)
+	fed := func() bool {
+		n.store.mu.Lock()
+		defer n.store.mu.Unlock()
+		return !n.store.watches[key].fed.IsZero()
+	}
+	// Either stream may take a line from the fake proxy: feed until ours has.
+	eventually(t, "a line", func() bool { p.lines <- n.value(t, 0); return fed() })
+
+	n.advance(silent - time.Minute)
+	n.up()
+	n.get()
+	time.Sleep(50 * time.Millisecond)
+	if c := p.conns.Load(); c != 2 {
+		t.Fatalf("%d streams within the republish interval, want 2", c)
+	}
+	n.advance(time.Minute)
+	n.up()
+	n.get()
+	eventually(t, "both reopened", func() bool { return p.conns.Load() == 4 })
+	if !n.logged(`"reason":"silent"`)() {
+		t.Errorf("log lacks reason silent:\n%s", n.log.String())
+	}
+}
+
+// Silence is no sign from a peer that is away or that never published.
+func TestWatchKeepsQuietStreams(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		line, up bool
+	}{{"away", true, false}, {"never published", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			p := newProxy(t, false)
+			n := newWatchNode(t, p.URL)
+			n.get()
+			eventually(t, "listen opened", n.logged(`"listen opened"`))
+			if c.line {
+				p.lines <- n.value(t, 0)
+				eventually(t, "peer back", n.logged(`"source":"push"`))
+			}
+			n.advance(time.Hour)
+			if c.up {
+				n.up()
+			}
+			n.get()
+			time.Sleep(50 * time.Millisecond)
+			if got := p.conns.Load(); got != 1 {
+				t.Errorf("%d streams, want 1", got)
+			}
+		})
+	}
+}
